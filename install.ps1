@@ -1,11 +1,11 @@
 $ErrorActionPreference = "Stop"
 
-$AUTOVENCORD_PAYLOAD_VERSION = "2026.10.13.1"
+$AUTOVENCORD_PAYLOAD_VERSION = "2026.12.17.2"
 $installerPayloadRef = if ($env:AUTOVENCORD_PAYLOAD_REF) { $env:AUTOVENCORD_PAYLOAD_REF } else { "main" }
 $installerPayloadMarker = "AUTOVENCORD_PAYLOAD_VERSION"
 $windowTitle = "AutoVencord"
-$scriptRoot = if ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { $PWD.Path }
-$tempDir = Join-Path $env:TEMP "AutoVencord"
+$scriptRoot = if ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { Join-Path $env:TEMP ([guid]::NewGuid().ToString("N")) }
+$tempDir = Join-Path $env:TEMP ("AutoVencord-" + [guid]::NewGuid().ToString("N"))
 $setupPath = Join-Path $tempDir "AutoVencord-Setup.ps1"
 $payloadManifestTempPath = Join-Path $tempDir "AutoVencord-Payload.json"
 $coreTempPath = Join-Path $tempDir "AutoVencord.Core.ps1"
@@ -98,7 +98,7 @@ function Test-CorePayload {
 
 function Initialize-CoreModule {
     $localCorePath = Join-Path $scriptRoot "AutoVencord.Core.ps1"
-    if (Test-Path -LiteralPath $localCorePath) {
+    if (Test-CorePayload -Path $localCorePath) {
         return $localCorePath
     }
 
@@ -441,6 +441,16 @@ function Get-StatusText {
             $discordValue = $Ui.DiscordMissing
             $discordMessage = if ($status.Installed) { $Ui.DiscordMissingInstalled } else { $Ui.DiscordMissingInstall }
         }
+        "DiscordPhoenix" {
+            $discordValue = "Phoenix (Rust)"
+            $beta = Get-PhoenixBetaState
+            if ($beta.Installed) { $discordValue += " / Vencord beta $($beta.Revision)" }
+            $discordMessage = if ($Ui.Language -eq "ru") {
+                Join-CodePoints @(1059,1089,1090,1072,1085,1086,1074,1080,1090,1100,32,8212,32,1074,1099,1073,1086,1088,32,1073,1077,1090,1099,32,80,104,111,101,110,105,120,46,32,1056,1072,1073,1086,1090,1072,1077,1090,32,1095,1072,1089,1090,1100,32,1087,1083,1072,1075,1080,1085,1086,1074,46)
+            } else {
+                "Install offers the Phoenix beta. Only some plugins are supported."
+            }
+        }
         "DiscordIncomplete" {
             $discordValue = $Ui.DiscordIncomplete
             $discordMessage = $Ui.DiscordIncompleteMessage
@@ -535,7 +545,7 @@ function Get-MenuEnabledStates {
         [pscustomobject]$Status
     )
 
-    if ($Status.DiscordState -ne "DiscordReady") {
+    if ($Status.DiscordState -notin @("DiscordReady", "DiscordPhoenix")) {
         if ($Status.InstalledOk) {
             return @($false, $false, $true, $true, $true)
         }
@@ -824,10 +834,11 @@ function Assert-DiscordReady {
         return
     }
 
-    if ($AllowBusy -and $discordState.State -in @("DiscordUpdating", "DiscordIncomplete")) {
+    if ($AllowBusy -and $discordState.State -in @("DiscordUpdating", "DiscordIncomplete", "DiscordPhoenix")) {
         return
     }
 
+    if ($discordState.State -eq "DiscordPhoenix") { throw (Get-StatusText -Ui $Ui).DiscordMessage }
     if ($discordState.State -eq "DiscordMissing") {
         throw $Ui.DiscordMissingInstall
     }
@@ -903,8 +914,18 @@ function Invoke-Install {
     )
 
     Assert-DiscordReady -Ui $Ui -AllowBusy
+    $enableBeta = $false
+    if (-not $env:AUTOVENCORD_MENU_ACTION -and (Get-DiscordState -SkipStabilityWait).State -eq "DiscordPhoenix") {
+        $question = if ($Ui.Language -eq "ru") {
+            Join-CodePoints @(1053,1077,1086,1092,1080,1094,1080,1072,1083,1100,1085,1072,1103,32,1073,1077,1090,1072,32,83,119,97,103,105,45,82,69,68,65,67,84,69,68,32,1089,32,1072,1074,1090,1086,1086,1073,1085,1086,1074,1083,1077,1085,1080,1077,1084,46,32,1055,1077,1088,1077,1079,1072,1087,1091,1089,1090,1080,1090,32,68,105,115,99,111,114,100,44,32,1080,1079,1084,1077,1085,1080,1090,32,1103,1088,1083,1099,1082,1080,32,1080,32,1072,1074,1090,1086,1079,1072,1087,1091,1089,1082,46,32,1058,1086,1083,1100,1082,1086,32,1095,1072,1089,1090,1100,32,1087,1083,1072,1075,1080,1085,1086,1074,46,32,1042,1074,1077,1076,1080,1090,1077,32,89,69,83,32,1076,1083,1103,32,1091,1089,1090,1072,1085,1086,1074,1082,1080,32,1080,1083,1080,32,69,110,116,101,114,32,1076,1083,1103,32,1087,1088,1086,1087,1091,1089,1082,1072)
+        } else {
+            "Unofficial Swagi-REDACTED beta with automatic updates. Restarts Discord and changes shortcuts and startup. Limited plugins. Type YES to install or Enter to skip"
+        }
+        $enableBeta = (Read-Host $question) -ceq "YES"
+    }
     $downloaded = Download-LatestInstaller -Ui $Ui -AllowLocalFallback
     Invoke-SetupScript -SetupScriptPath $downloaded.SetupPath -PatchNow -Ui $Ui
+    if ($enableBeta) { Invoke-PhoenixBeta -Action install }
     Reset-UpdateAvailabilityCache
 }
 
@@ -916,15 +937,6 @@ function Stop-AutoVencordWatchdogForUninstall {
     Write-Host $Ui.StoppingWatchdog -ForegroundColor Yellow
     Stop-AutoVencordTask
 
-    try {
-        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object {
-                ($_.Name -in @("powershell.exe", "pwsh.exe")) -and
-                $_.CommandLine -like "*watchdog.ps1*"
-            } |
-            Where-Object { $_.ProcessId -ne $PID } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    } catch {}
 
     Start-Sleep -Seconds 1
 }
@@ -935,7 +947,7 @@ function Stop-DiscordForVencordUninstall {
     )
 
     Write-Host $Ui.ClosingDiscord -ForegroundColor Yellow
-    Get-Process Discord -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-ClassicDiscordProcesses -Root (Get-AutoVencordContext).DiscordRoot | Stop-Process -Force -ErrorAction SilentlyContinue
     $deadline = (Get-Date).AddSeconds(20)
 
     while ((Get-Date) -lt $deadline) {
@@ -983,6 +995,7 @@ function Restore-DiscordAsarBackupIfNeeded {
 function Test-CanUninstallVencordPatch {
     $status = Get-AutoVencordStatus
     $context = Get-AutoVencordContext
+    if ($status.Discord.State -eq "DiscordPhoenix") { return (Get-PhoenixBetaState).Managed }
     return ((Test-Path -LiteralPath $context.InstallerPath) -and $status.Discord.State -eq "DiscordReady")
 }
 
@@ -1081,6 +1094,11 @@ function Invoke-VencordPatchUninstall {
         [hashtable]$Ui
     )
 
+    if ((Get-DiscordState -SkipStabilityWait).State -eq "DiscordPhoenix") {
+        if (-not (Get-PhoenixBetaState).Managed) { throw $Ui.UninstallBothUnavailable }
+        Invoke-PhoenixBeta -Action uninstall
+        return
+    }
     Assert-DiscordReady -Ui $Ui
     $context = Get-AutoVencordContext
     if (-not (Test-Path -LiteralPath $context.InstallerPath)) {
@@ -1122,20 +1140,15 @@ function Invoke-Uninstall {
     Stop-AutoVencordTask
     $null = Invoke-SchtasksSafe -Arguments @("/Delete", "/TN", $context.TaskName, "/F")
 
-    try {
-        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object {
-                ($_.Name -in @("powershell.exe", "pwsh.exe")) -and
-                $_.CommandLine -like "*watchdog.ps1*"
-            } |
-            Where-Object { $_.ProcessId -ne $PID } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    } catch {}
 
     $pathsToRemove = @(
         $context.WatchdogPath,
         $context.CorePath,
         $context.InstallerPath,
+        (Join-Path $context.BaseDir "PhoenixInstallerCli.exe"),
+        (Join-Path $context.BaseDir "phoenix-beta.json"),
+        (Join-Path $context.BaseDir "AutoVencord-Phoenix.dll"),
+        (Join-Path $context.BaseDir "Phoenix-original.dll"),
         $context.BatchPath,
         $context.SetupPath,
         $context.PayloadManifestPath,
@@ -1150,12 +1163,11 @@ function Invoke-Uninstall {
         Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     }
 
-    Remove-Item -LiteralPath $context.BaseDir -Force -Recurse -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $context.BaseDir) {
-        $runtimeLeft = Get-ChildItem -LiteralPath $context.BaseDir -Force -ErrorAction SilentlyContinue
-        if ($runtimeLeft.Count -gt 0) {
-            throw "AutoVencord uninstaller could not remove all files."
-        }
+    if (-not (Get-ChildItem -LiteralPath $context.BaseDir -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $context.BaseDir -Force -ErrorAction SilentlyContinue
+    }
+    if ($pathsToRemove | Where-Object { Test-Path -LiteralPath $_ }) {
+        throw "AutoVencord uninstaller could not remove all runtime files."
     }
 
     Reset-UpdateAvailabilityCache
@@ -1184,6 +1196,9 @@ function Invoke-Update {
     }
 
     Invoke-SetupScript -SetupScriptPath $downloaded.SetupPath -PatchNow -Ui $Ui
+    if ($status.DiscordState -eq "DiscordPhoenix" -and (Get-PhoenixBetaState).Managed) {
+        Install-PhoenixAdditions -Interactive
+    }
     Reset-UpdateAvailabilityCache
     return $true
 }

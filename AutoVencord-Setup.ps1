@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$payloadVersion = "2026.10.13.1"
+$payloadVersion = "2026.12.17.2"
 $payloadRef = if ($env:AUTOVENCORD_PAYLOAD_REF) { $env:AUTOVENCORD_PAYLOAD_REF } else { "main" }
 $baseDir = Join-Path $env:LOCALAPPDATA "AutoVencord"
 $taskName = "AutoVencord Watchdog"
@@ -261,6 +261,10 @@ schtasks /Delete /TN "%TASK_NAME%" /F >nul 2>&1
 del /f /q "%BASE_DIR%watchdog.ps1" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord.Core.ps1" >nul 2>&1
 del /f /q "%BASE_DIR%VencordInstallerCli.exe" >nul 2>&1
+del /f /q "%BASE_DIR%PhoenixInstallerCli.exe" >nul 2>&1
+del /f /q "%BASE_DIR%phoenix-beta.json" >nul 2>&1
+del /f /q "%BASE_DIR%AutoVencord-Phoenix.dll" >nul 2>&1
+del /f /q "%BASE_DIR%Phoenix-original.dll" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord-OneClick.bat" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord-Setup.ps1" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord-Payload.json" >nul 2>&1
@@ -359,12 +363,15 @@ try {
         $restartDiscordAfterPatch = Test-DiscordClientRunning -DiscordRoot (Get-AutoVencordContext).DiscordRoot
         $readyState = Get-DiscordState -SkipStabilityWait
 
-        if ($readyState.State -eq "DiscordReady") {
+        if ($readyState.State -eq "DiscordPhoenix") {
+            Write-Warning $readyState.Message
+            Write-AutoVencordLog -Phase "SETUP" -Action "skip-phoenix" -Message $readyState.Message
+        } elseif ($readyState.State -eq "DiscordReady") {
             $existingPatch = Get-PatchState -AppDir $readyState.Latest
             if ($existingPatch.State -eq "PatchPresent") {
                 Write-AutoVencordLog -Phase "SETUP" -Action "patch-state" -Message "Discord is already patched." -Fingerprint $existingPatch.Fingerprint
             } else {
-                Get-Process Discord -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                Get-ClassicDiscordProcesses -Root (Get-AutoVencordContext).DiscordRoot | Stop-Process -Force -ErrorAction SilentlyContinue
                 $readyState = Wait-ForDiscordReady -MaxWaitSeconds 60 -LogPhase "SETUP"
 
                 if ($readyState.State -eq "DiscordReady") {

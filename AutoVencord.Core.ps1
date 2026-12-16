@@ -1,4 +1,4 @@
-$script:AutoVencordPayloadVersion = "2026.10.13.1"
+$script:AutoVencordPayloadVersion = "2026.12.17.2"
 $script:AutoVencordExitCodes = @{
     Success = 0
     NetworkFailure = 10
@@ -373,6 +373,12 @@ function Stop-AutoVencordTask {
     }
 
     $null = Invoke-SchtasksSafe -Arguments @("/End", "/TN", $context.TaskName)
+    # A headless conhost task may finish while its PowerShell child still owns the mutex.
+    $path = [regex]::Escape($context.WatchdogPath)
+    $pattern = '(?i)\s-File\s+"?' + $path + '"?\s*$'
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.SessionId -eq [System.Diagnostics.Process]::GetCurrentProcess().SessionId -and $_.CommandLine -match $pattern } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
 function Get-AutoVencordCurrentUserId {
@@ -544,7 +550,7 @@ function Resolve-DiscordRootFromPath {
 
             if ($fileName -ieq "Discord.exe") {
                 $appDir = Split-Path -Parent $normalized
-                if ((Split-Path -Leaf $appDir) -like "app-*") {
+                if ((Split-Path -Leaf $appDir) -match "^(app-|phoenix-[0-9])") {
                     return (Split-Path -Parent $appDir)
                 }
             }
@@ -553,7 +559,7 @@ function Resolve-DiscordRootFromPath {
         }
 
         if ([System.IO.Directory]::Exists($normalized)) {
-            if ((Split-Path -Leaf $normalized) -like "app-*") {
+            if ((Split-Path -Leaf $normalized) -match "^(app-|phoenix-[0-9])") {
                 return (Split-Path -Parent $normalized)
             }
 
@@ -579,6 +585,7 @@ function Test-DiscordRootCandidate {
         Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "Discord.exe") } |
         Select-Object -First 1
 
+    if (-not $appDir -and (Get-PhoenixInstall -Root $root)) { return $true }
     return (($null -ne $appDir) -or ((Split-Path -Leaf $root) -ieq "Discord" -and (Test-Path -LiteralPath $updatePath)))
 }
 
@@ -770,7 +777,7 @@ function Get-DiscordClientProcesses {
 
     return @(Get-Process Discord -ErrorAction SilentlyContinue | Where-Object {
         try {
-            $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)
+            $_.Path -and $_.Path.StartsWith(($root.TrimEnd('\') + '\'), [System.StringComparison]::OrdinalIgnoreCase)
         } catch {
             $false
         }
@@ -1060,6 +1067,185 @@ function Get-DiscordFingerprint {
     return "{0}|{1}|{2}" -f $AppDir.Name, $AppDir.LastWriteTimeUtc.ToString("o"), $length
 }
 
+function Get-PhoenixInstall {
+    param([string]$Root)
+
+    Get-ChildItem -LiteralPath $Root -Directory -Filter "phoenix-*" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^phoenix-\d+(\.\d+)+$' -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName "Discord.exe") -PathType Leaf) } |
+        Select-Object -First 1
+}
+
+function Test-DiscordPhoenixSelected {
+    param([string]$Root)
+
+    $classic = $false
+    foreach ($client in Get-DiscordClientProcesses -DiscordRoot $Root) {
+        $folder = Split-Path -Leaf (Split-Path -Parent $client.Path)
+        if ($folder -match '^phoenix-\d') { return $true }
+        if ($folder -like "app-*") { $classic = $true }
+    }
+    if ($classic) { return $false }
+
+    $settings = Join-Path $Root "launcher_settings.toml"
+    if (Test-Path -LiteralPath $settings -PathType Leaf) {
+        try {
+            $config = Get-Content -LiteralPath $settings -Raw -ErrorAction Stop
+            if ($config -match '(?im)^\s*distribution\s*=\s*["'']phoenix["'']') { return $true }
+        } catch {
+            if (Get-PhoenixInstall -Root $Root) { return $true }
+        }
+    }
+    if (-not (Get-PhoenixInstall -Root $Root)) { return $false }
+    return -not (Get-ChildItem -LiteralPath $Root -Directory -Filter "app-*" -ErrorAction SilentlyContinue |
+        Where-Object { Test-DiscordAppInstallComplete -AppDir $_ } | Select-Object -First 1)
+}
+
+function Get-ClassicDiscordProcesses {
+    param([string]$Root)
+    Get-DiscordClientProcesses -DiscordRoot $Root | Where-Object {
+        (Split-Path -Leaf (Split-Path -Parent $_.Path)) -like "app-*"
+    }
+}
+
+function Get-PhoenixBetaState {
+    $context = Get-AutoVencordContext
+    $dir = Join-Path $env:APPDATA "Vencord\phoenix\bootstrap"
+    $build = Read-JsonFile (Join-Path $dir "build.json")
+    $launch = Read-JsonFile (Join-Path $dir "launch.json")
+    $marker = Join-Path $context.BaseDir "phoenix-beta.json"
+    $choice = Read-JsonFile $marker
+    $installed = $launch.discordRoot -eq $context.DiscordRoot -and $build.revision -and
+        (Test-Path -LiteralPath (Join-Path $dir "phoenix_mod_loader.exe") -PathType Leaf)
+    return [pscustomobject]@{
+        Installed = [bool]$installed
+        Revision = $build.revision
+        Marker = $marker
+        Managed = ($installed -and $choice.provider -eq "Swagi-REDACTED" -and $choice.root -eq $context.DiscordRoot)
+    }
+}
+
+function Get-PhoenixRelease {
+    param([string]$Root)
+    $ErrorActionPreference = "Stop"
+    Enable-Tls12IfAvailable
+    $url = "https://github.com/Swagi-REDACTED/Vencord-Phoenix/releases/download/phoenix-beta/phoenix-build.json"
+    $release = Invoke-RestMethod -Uri $url -TimeoutSec 30 -UseBasicParsing
+    if ($release -is [byte[]]) { $release = [Text.Encoding]::UTF8.GetString($release) }
+    if ($release -is [string]) { $release = $release | ConvertFrom-Json }
+    $target = @($release.targets | Where-Object { $_.channel -eq "stable" })
+    if ($target.Count -ne 1 -or $target[0].version -notmatch '^\d+\.\d+\.\d+$' -or
+        $release.revision -notmatch '^[a-f0-9]{7,40}$' -or $release.files.'VencordInstallerCli.exe' -ne $script:PhoenixCliHash) {
+        throw "Unrecognized Phoenix release. Update AutoVencord before retrying."
+    }
+    $latest = Get-ChildItem -LiteralPath $Root -Directory -Filter "phoenix-*" |
+        Where-Object { $_.Name -match '^phoenix-\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]$_.Name.Substring(8) } -Descending | Select-Object -First 1
+    if (-not $latest -or $target[0].exeSha256 -notmatch '^[a-f0-9]{64}$') {
+        throw "Missing Phoenix client or invalid release metadata."
+    }
+    # The beta installer checks native compatibility for newer builds before installation.
+    if ($latest.Name -eq "phoenix-$($target[0].version)" -and
+        (Get-FileSha256 (Join-Path $latest.FullName "Discord.exe")) -ne $target[0].exeSha256) {
+        throw "Discord does not match the Phoenix Stable release."
+    }
+    if ([version]$latest.Name.Substring(8) -lt [version]$target[0].version) {
+        throw "Update Discord Phoenix before installing this beta."
+    }
+    return $release
+}
+
+$script:PhoenixCliHash = "B7B31F0E53FAD3D9057666D957C5280C404E941951AAB5EF16432032D14AA59C"
+
+$script:PhoenixHostHash = "5F4FC42D09997A7E26BD4FF28CD6DA9AC625CB9F4D716D6625AB3984A015800F"
+$script:PhoenixBaseHash = "D137C28DF410B209EDAF92F057B4369110CECBDBDFC223BED8032F5903D0C4E2"
+
+function Install-PhoenixAdditions {
+    param([switch]$Interactive)
+    $state = Get-PhoenixBetaState
+    if (-not $state.Managed -or $state.Revision -ne "59b0607") { return }
+    $context = Get-AutoVencordContext
+    $dir = Join-Path $env:APPDATA "Vencord\phoenix\bootstrap"
+    $hostPath = Join-Path $dir "phoenix_mod_host.dll"
+    $existing = Get-FileSha256 $hostPath
+    if ($existing -eq $script:PhoenixHostHash) { return }
+    if ($existing -notin @($script:PhoenixBaseHash, "02E1F598072E999B6EB405AA41B0EE1A7106E7A494578E3A67F12EFB622F531F")) {
+        throw "Custom Phoenix host detected. Leaving it unchanged."
+    }
+    $cache = Join-Path $context.BaseDir "AutoVencord-Phoenix.dll"
+    if ((Get-FileSha256 $cache) -ne $script:PhoenixHostHash) {
+        $url = "https://github.com/Kevanko/AutoVencord/releases/download/v2026.12.17.2/AutoVencord-Phoenix.dll"
+        $download = Invoke-DownloadToFile -Urls @($url) -DestinationPath $cache -MinBytes 102400 -ValidationScript {
+            param($Path)
+            (Get-FileSha256 $Path) -eq $script:PhoenixHostHash
+        }
+        if (-not $download.Success) { throw "Phoenix add-on download or verification failed." }
+    }
+
+    $temp = Join-Path $dir ("av-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+        Copy-Item -LiteralPath $cache -Destination $temp -ErrorAction Stop
+        if ((Get-FileSha256 $temp) -ne $script:PhoenixHostHash -or (Get-FileSha256 $hostPath) -ne $existing) {
+            throw "Phoenix files changed during install."
+        }
+        [IO.File]::Replace($temp, $hostPath, (Join-Path $context.BaseDir "Phoenix-original.dll"))
+        Write-AutoVencordLog -Action "phoenix-host" -Message "Verified Phoenix add-ons installed."
+        if ($Interactive) { Write-Host "Restart Phoenix and enable ReadAllNotificationsButton in Vencord > Plugins." }
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-PhoenixBeta {
+    param([Parameter(Mandatory)][ValidateSet("install","update","uninstall")][string]$Action)
+
+    $ErrorActionPreference = "Stop"
+    $context = Get-AutoVencordContext
+    $root = $context.DiscordRoot
+    $before = Get-PhoenixBetaState
+    if ($Action -ne "install" -and -not $before.Managed) { return }
+    if ($root -ne (Join-Path $env:LOCALAPPDATA "Discord") -or
+        $env:PROCESSOR_ARCHITECTURE -ne "AMD64" -or -not (Get-PhoenixInstall -Root $root)) {
+        throw "Phoenix beta requires Discord Stable for Windows x64 in its default folder."
+    }
+    if ($Action -eq "update" -and (Test-DiscordClientRunning -DiscordRoot $root)) { return }
+    $operation = $Action
+    if ($Action -ne "uninstall") {
+        $release = Get-PhoenixRelease -Root $root
+        if ($Action -eq "update" -and $before.Revision -eq $release.revision) {
+            if ($before.Revision -eq "59b0607") { Install-PhoenixAdditions }
+            return
+        }
+        if ($before.Installed) { $operation = "repair" }
+    }
+    $cli = Join-Path $context.BaseDir "PhoenixInstallerCli.exe"
+    if ((Get-FileSha256 $cli) -ne $script:PhoenixCliHash) {
+        if ($Action -ne "install") { throw "Reinstall the Phoenix beta installer from the menu." }
+        $url = "https://github.com/Swagi-REDACTED/Vencord-Phoenix/releases/download/phoenix-beta/VencordInstallerCli.exe"
+        $download = Invoke-DownloadToFile -Urls @($url) -DestinationPath $cli -MinBytes 102400 -ValidationScript {
+            param($Path)
+            (Get-FileSha256 $Path) -eq $script:PhoenixCliHash
+        }
+        if (-not $download.Success) { throw "Phoenix installer download or verification failed." }
+    }
+    if (-not (Test-DiscordPhoenixSelected -Root $root)) { throw "Discord changed client during setup." }
+    if ($Action -eq "update" -and (Test-DiscordClientRunning -DiscordRoot $root)) { return }
+    if ((Get-FileSha256 $cli) -ne $script:PhoenixCliHash) { throw "Phoenix CLI hash mismatch." }
+    $process = Start-Process -FilePath $cli -ArgumentList @("--$operation","--branch","phoenix") -PassThru -NoNewWindow
+    if (-not $process.WaitForExit(240000)) { throw "Phoenix installer still running. Check its status." }
+    if ($process.ExitCode -ne 0) { throw "Phoenix installer failed ($($process.ExitCode))." }
+    $after = Get-PhoenixBetaState
+    if ($Action -eq "uninstall") {
+        if ($after.Installed) { throw "Phoenix removal could not be verified." }
+        Write-JsonFileAtomic -Path $before.Marker -Object @{provider="disabled"}
+    } else {
+        if (-not $after.Installed -or $after.Revision -ne $release.revision) { throw "Phoenix installation could not be verified." }
+        Write-JsonFileAtomic -Path $after.Marker -Object @{provider="Swagi-REDACTED";root=$root}
+        Install-PhoenixAdditions -Interactive:($Action -eq "install")
+    }
+    Write-AutoVencordLog -Action "phoenix-$Action" -Message "Verified Phoenix beta installation state."
+}
+
 function Get-DiscordState {
     param(
         [switch]$SkipStabilityWait
@@ -1072,6 +1258,15 @@ function Get-DiscordState {
             Message = "Discord was not found."
             Latest = $null
             Fingerprint = $null
+        }
+    }
+
+    if (Test-DiscordPhoenixSelected -Root $discordRoot) {
+        return [pscustomobject]@{
+            State = "DiscordPhoenix"
+            Message = "Phoenix detected. Electron patching suspended."
+            Latest = $null
+            Fingerprint = "phoenix"
         }
     }
 
@@ -1197,7 +1392,7 @@ function Wait-ForDiscordReady {
 
     while ((Get-Date) -lt $deadline) {
         $state = Get-DiscordState
-        if ($state.State -eq "DiscordReady") {
+        if ($state.State -in @("DiscordReady", "DiscordPhoenix")) {
             return $state
         }
 
@@ -1226,6 +1421,7 @@ function Wait-ForDiscordFilesystemQuiet {
 
     while ((Get-Date) -lt $deadline) {
         $state = Get-DiscordState -SkipStabilityWait
+        if ($state.State -eq "DiscordPhoenix") { return $state }
         $fingerprint = [string]$state.Fingerprint
 
         if ($state.State -eq "DiscordReady") {
@@ -1379,7 +1575,10 @@ function Invoke-VencordCliAction {
     $exitCode = 1
 
     try {
-        $process = Start-Process -FilePath $InstallerPath -ArgumentList @("-$Action", "-location", $DiscordRoot) -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        if (Test-DiscordPhoenixSelected -Root $DiscordRoot) {
+            throw "Skipped Vencord CLI because Discord switched to Phoenix."
+        }
+        $process = Start-Process -FilePath $InstallerPath -ArgumentList @("-$Action", "-location", ("`"{0}`"" -f $DiscordRoot)) -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
             $timedOut = $true
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
@@ -1522,6 +1721,11 @@ function Test-RelevantDiscordPath {
     }
 
     $leafName = Split-Path -Leaf $normalizedPath
+    if ($normalizedPath -like "*\phoenix\app.lock" -or $leafName -eq "launcher_settings.toml" -or $leafName -match '^phoenix-\d' -or
+        $normalizedPath -like "*\phoenix-*\Discord.exe") {
+        return $true
+    }
+
     if ($leafName -like "app-*") {
         return $true
     }
@@ -1576,6 +1780,12 @@ function Start-AutoVencordWatchdogLoop {
                 Get-DiscordState
             }
 
+            if ($discordState.State -eq "DiscordPhoenix" -and (Get-PhoenixBetaState).Managed) {
+                try { Invoke-PhoenixBeta -Action update } catch {
+                    Write-AutoVencordLog -Phase "WATCHDOG" -Action "phoenix-deferred" -Message $_.Exception.Message
+                }
+                return
+            }
             if ($discordState.State -ne "DiscordReady") {
                 Write-AutoVencordLog -Phase "WATCHDOG" -Action "discord-state" -Message $discordState.Message -Fingerprint $discordState.Fingerprint
 
@@ -1719,39 +1929,51 @@ function Start-AutoVencordWatchdogLoop {
                 $watcher.EnableRaisingEvents = $true
 
                 Register-ObjectEvent -InputObject $watcher -EventName Created -SourceIdentifier "AutoVencord.Created" | Out-Null
+                Register-ObjectEvent -InputObject $watcher -EventName Deleted -SourceIdentifier "AutoVencord.Deleted" | Out-Null
                 Register-ObjectEvent -InputObject $watcher -EventName Changed -SourceIdentifier "AutoVencord.Changed" | Out-Null
                 Register-ObjectEvent -InputObject $watcher -EventName Renamed -SourceIdentifier "AutoVencord.Renamed" | Out-Null
                 Register-ObjectEvent -InputObject $watcher -EventName Error -SourceIdentifier "AutoVencord.Error" | Out-Null
 
                 Write-AutoVencordLog -Phase "WATCHDOG" -Action "watcher-start" -Message "Watcher started."
                 Invoke-PatchCheck
+                $nextCheck = (Get-Date).AddSeconds($context.PeriodicCheckSeconds)
 
                 while (Test-Path -LiteralPath (Get-AutoVencordContext).DiscordRoot) {
-                    $event = Wait-Event -Timeout $context.PeriodicCheckSeconds
-                    if ($event) {
-                        $sourceIdentifier = $event.SourceIdentifier
-                        $eventPath = $null
-                        try {
-                            $eventPath = $event.SourceEventArgs.FullPath
-                        } catch {}
-
+                    $remaining = [Math]::Ceiling(($nextCheck - (Get-Date)).TotalSeconds)
+                    $eventPath = $null
+                    if ($remaining -gt 0 -and (Wait-Event -Timeout $remaining)) {
                         Start-Sleep -Seconds $context.DebounceSeconds
-                        Get-Event -ErrorAction SilentlyContinue |
-                            Where-Object { $_.SourceIdentifier -like "AutoVencord.*" } |
-                            Remove-Event -ErrorAction SilentlyContinue
-
-                        if ($sourceIdentifier -eq "AutoVencord.Error") {
+                        # A log write may precede the launcher switch in the same burst.
+                        $watcherError = $false
+                        foreach ($queued in @(Get-Event -ErrorAction SilentlyContinue)) {
+                            if ($queued.SourceIdentifier -notlike "AutoVencord.*") { continue }
+                            if ($queued.SourceIdentifier -eq "AutoVencord.Error") {
+                                $watcherError = $true
+                            } elseif (-not $eventPath) {
+                                $argsInfo = $queued.SourceEventArgs
+                                if (Test-RelevantDiscordPath -Path $argsInfo.FullPath) {
+                                    $eventPath = $argsInfo.FullPath
+                                } elseif ($argsInfo.OldFullPath -and (Test-RelevantDiscordPath -Path $argsInfo.OldFullPath)) {
+                                    $eventPath = $argsInfo.OldFullPath
+                                }
+                            }
+                            Remove-Event -EventIdentifier $queued.EventIdentifier -ErrorAction SilentlyContinue
+                        }
+                        if ($watcherError) {
                             Write-AutoVencordLog -Phase "WATCHDOG" -Action "watcher-error" -Message "Watcher error detected, restarting."
                             break
                         }
-
-                        if (Test-RelevantDiscordPath -Path $eventPath) {
-                            Write-AutoVencordLog -Phase "WATCHDOG" -Action "filesystem-change" -Message "Relevant Discord filesystem change detected." -Fingerprint $eventPath
-                            Invoke-PatchCheck -WaitForQuiet
-                        }
-                    } else {
-                        Invoke-PatchCheck
                     }
+
+                    if ($eventPath) {
+                        Write-AutoVencordLog -Phase "WATCHDOG" -Action "filesystem-change" -Message "Relevant Discord filesystem change detected." -Fingerprint $eventPath
+                        Invoke-PatchCheck -WaitForQuiet
+                    } elseif ((Get-Date) -ge $nextCheck) {
+                        Invoke-PatchCheck
+                    } else {
+                        continue
+                    }
+                    $nextCheck = (Get-Date).AddSeconds($context.PeriodicCheckSeconds)
                 }
             } catch {
                 Write-AutoVencordLog -Phase "WATCHDOG" -Action "watcher-crash" -Message $_.Exception.Message

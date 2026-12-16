@@ -32,6 +32,10 @@ irm https://raw.githubusercontent.com/Kevanko/AutoVencord/main/install.ps1 | iex
 
 ## Как это работает
 
+Для Discord Stable в стандартной папке Windows x64 выберите «Установить» и введите YES, чтобы подключить [неофициальную бету Phoenix](https://github.com/Swagi-REDACTED/Vencord-Phoenix/releases/tag/phoenix-beta). Она может перезапустить Discord, меняет ярлыки и автозапуск. Доступна часть плагинов. Watchdog проверяет обновления беты, когда Phoenix закрыт. При смене хэша установщика обновление приостанавливается. Новые сборки проверяет нативный загрузчик. Чтобы убрать бету, при выбранном Phoenix запустите удаление вместе с Vencord. Для Electron используется отдельный официальный CLI.
+
+Перезапустите Phoenix и включите **ReadAllNotificationsButton** в **Vencord Settings → Plugins**. Кнопка Read All под «Главной» помечает прочитанными все серверы активного профиля, включая заглушённые. Личные сообщения остаются без изменений. [Исходники изменений и сборка](native/phoenix/README.md).
+
 - Скрытый watchdog (задача Планировщика `AutoVencord Watchdog`) следит за папкой Discord.
 - Когда Discord ставит новую версию `app-*`, он ждёт окончания обновления.
 - Если патч слетел — запускает официальный `VencordInstallerCli.exe` и проверяет результат.

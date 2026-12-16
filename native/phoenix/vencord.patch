@@ -1,0 +1,146 @@
+--- a/native/phoenix/host/src/plugins.rs
++++ b/native/phoenix/host/src/plugins.rs
+@@ -25,7 +25,35 @@
+     pub authors: &'static str,
+     pub tags: &'static [&'static str],
+ }
+-pub const CATALOG: [Plugin; 8] = [
++pub const CATALOG: [Plugin; 12] = [
++    Plugin {
++        name: "RelationshipNotifier",
++        folder: "relationshipNotifier",
++        description: "Live alerts for changes to friends, requests, servers and group chats. Includes manual removals.",
++        authors: "AutoVencord",
++        tags: &["Utility"],
++    },
++    Plugin {
++        name: "CallTimer",
++        folder: "callTimer",
++        description: "Displays elapsed time during a voice call on this device.",
++        authors: "Sunbird contributors, AutoVencord",
++        tags: &["Utility"],
++    },
++    Plugin {
++        name: "ReadAllNotificationsButton",
++        folder: "readAllNotificationsButton",
++        description: "Adds Read All under Home for unread servers. Direct messages are excluded.",
++        authors: "Sunbird contributors, AutoVencord",
++        tags: &["Utility"],
++    },
++    Plugin {
++        name: "DisableCallIdle",
++        folder: "disableCallIdle",
++        description: "Keeps the client in an idle DM call. Server AFK policy is unchanged.",
++        authors: "Sunbird contributors, AutoVencord",
++        tags: &["Utility"],
++    },
+     Plugin {
+         name: "FakeNitro",
+         folder: "fakeNitro",
+@@ -109,6 +137,8 @@
+     log: logger::Log,
+     cache: hidden::Cache,
+     account: String,
++    voice_session: Option<String>,
++    voice_channel: Option<String>,
+     premium: bool,
+ }
+ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+@@ -177,6 +207,9 @@
+     let result = ui::prepare_plugins(
+         &settings::home(),
+         ui::EmbeddedPlugins {
++            read_all: enabled("ReadAllNotificationsButton"),
++            call_timer: enabled("CallTimer"),
++            keep_dm_call: enabled("DisableCallIdle"),
+             gateway,
+             filter_request,
+             command_visible,
+@@ -231,10 +264,31 @@
+     } else {
+         &mut envelope
+     };
++    if let Some(title) = relationship_change(event, data) {
++        if enabled("RelationshipNotifier") {
++            let mut notice = ui::Notice::plain("RelationshipNotifier", title, None);
++            notice.no_persist = true;
++            let _ = ui::show_notice(notice);
++        }
++    }
+     let mut rewritten = false;
+     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+     match event {
++        "VOICE_STATE_UPDATE" if data["user_id"].as_str() == Some(&state.account) && enabled("CallTimer") => {
++            let session = data["session_id"].as_str();
++            let channel = if session.is_some() && session != state.voice_session.as_deref() {
++                None
++            } else {
++                data["channel_id"].as_str()
++            };
++            if channel != state.voice_channel.as_deref() {
++                state.voice_channel = channel.map(str::to_owned);
++                call_timer(channel.is_some());
++            }
++        }
+         "READY" => {
++            if state.voice_channel.take().is_some() { call_timer(false); }
++            state.voice_session = data["session_id"].as_str().map(str::to_owned);
+             if let Some(id) = data["user"]["id"].as_str() {
+                 if state.account != id {
+                     state.cache = hidden::Cache::default();
+@@ -900,3 +954,44 @@
+         sections,
+     );
+ }
++
++fn call_timer(active: bool) {
++    use std::{sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}};
++    static GENERATION: AtomicU64 = AtomicU64::new(0);
++    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
++    if !active {
++        ui::show_call_time(None);
++        return;
++    }
++    let started = Instant::now();
++    let _ = std::thread::Builder::new().name("vencord-call-timer".into()).spawn(move || {
++        while generation == GENERATION.load(Ordering::SeqCst) {
++            let seconds = started.elapsed().as_secs();
++            let label = if seconds >= 3600 {
++                format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
++            } else {
++                format!("{}:{:02}", seconds / 60, seconds % 60)
++            };
++            ui::show_call_time(Some(label));
++            std::thread::sleep(Duration::from_secs(1));
++        }
++    });
++}
++
++fn relationship_change(event: &str, data: &Value) -> Option<&'static str> {
++    match (event, data["type"].as_u64()) {
++        ("RELATIONSHIP_REMOVE", Some(1)) => Some("Friend removed"),
++        ("RELATIONSHIP_REMOVE", Some(3)) => Some("Incoming friend request removed"),
++        ("CHANNEL_DELETE", Some(3)) => Some("Group chat removed"),
++        ("GUILD_DELETE", _) if data["unavailable"] != true && data["id"].is_string() =>
++            Some("Server removed"),
++        _ => None,
++    }
++}
++
++#[test]
++fn relationship_events_ignore_outages_and_regular_channels() {
++    assert_eq!(relationship_change("GUILD_DELETE", &json!({"id":"1","unavailable":true})), None);
++    assert_eq!(relationship_change("CHANNEL_DELETE", &json!({"type":0})), None);
++    assert_eq!(relationship_change("RELATIONSHIP_REMOVE", &json!({"type":1})), Some("Friend removed"));
++}
+--- a/native/phoenix/host/src/plugin-metadata.json
++++ b/native/phoenix/host/src/plugin-metadata.json
+@@ -1,4 +1,8 @@
+ {
++    "ReadAllNotificationsButton": {"name": "ReadAllNotificationsButton", "description": "Adds Read All under Home for unread servers. Direct messages are excluded.", "tags": ["Utility"], "authors": []},
++    "DisableCallIdle": {"name": "DisableCallIdle", "description": "Keeps the client in an idle DM call. Server AFK policy is unchanged.", "tags": ["Utility"], "authors": []},
++    "RelationshipNotifier": {"name":"RelationshipNotifier","description":"Live alerts for friend, request, group and server removals, including your own actions.","authors":[],"tags":["Utility"]},
++    "CallTimer": {"name":"CallTimer","description":"Displays elapsed call time.","authors":[],"tags":["Utility"]},
+     "FakeNitro": {
+         "name": "FakeNitro",
+         "authors": [

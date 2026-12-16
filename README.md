@@ -32,6 +32,10 @@ In the menu pick **Install** → press **Enter** again to confirm. Done.
 
 ## How it works
 
+On Windows x64 with Discord Stable in its default folder, select Install and type YES to opt into the [unofficial Phoenix beta](https://github.com/Swagi-REDACTED/Vencord-Phoenix/releases/tag/phoenix-beta). It can restart Discord and change shortcuts and startup. Only a subset of plugins is available. The watchdog checks for a new beta revision while Phoenix is closed. A changed installer hash pauses updates. The native loader checks compatibility on new Discord builds. To remove the beta, select Uninstall with Vencord while Phoenix is selected. Classic uses the official CLI separately.
+
+Restart Phoenix and enable **ReadAllNotificationsButton** in **Vencord Settings → Plugins**. Read All marks all servers in the active profile, including muted servers. Direct messages are excluded. [Native changes and build instructions](native/phoenix/README.md).
+
 - A hidden watchdog (Task Scheduler: `AutoVencord Watchdog`) watches the Discord folder.
 - When Discord installs a new `app-*` version, it waits for the update to finish.
 - If the patch is gone, it runs the official `VencordInstallerCli.exe` and verifies the result.

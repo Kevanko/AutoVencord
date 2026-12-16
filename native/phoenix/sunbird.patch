@@ -1,0 +1,146 @@
+--- a/crates/runtime-desktop/src/vencord_bridge.rs
++++ b/crates/runtime-desktop/src/vencord_bridge.rs
+@@ -204,6 +204,9 @@
+ pub use phoenix_runtime::discord::RequestAction as NativeRequest;
+ pub use crate::context_menu::Target as NativeMenuTarget;
+ pub struct EmbeddedPlugins {
++   pub read_all: bool,
++   pub keep_dm_call: bool,
++   pub call_timer: bool,
+    pub gateway: fn(&str, &str) -> EmbeddedAction,
+    pub filter_request: fn(&str, &str, &[u8]) -> Option<NativeRequest>,
+    pub command_visible: fn(&str, u64) -> bool,
+@@ -245,6 +248,26 @@
+    crate::no_track::install(&image, &ix)?;
+    crate::discord::install(&image, &ix);
+    crate::builtins::install(&image, &ix);
++   let config = PLUGINS.get().unwrap();
++   if config.read_all {
++      crate::read_state::install(&ix);
++      crate::server_list::install(&image, &ix);
++      if crate::server_list::ready() && crate::read_state::available() {
++         crate::server_list::set(crate::server_list::Button {
++            id: READ_ALL_ID, label: "Read All".to_owned(),
++         });
++         log::info!("ReadAllNotificationsButton ready");
++      } else {
++         log::warn!("ReadAllNotificationsButton unavailable on this build");
++      }
++   }
++   if config.call_timer {
++      crate::user_panel::install(&image, &ix);
++   }
++   if config.keep_dm_call {
++      crate::call_idle::install_dm(&image, &ix);
++      crate::call_idle::turn_off([crate::call_idle::Timer::DmCall]);
++   }
+    crate::ready::install(&image, &ix);
+    crate::observers::install(&image, &ix);
+    crate::message::install(&ix);
+@@ -358,3 +381,82 @@
+ pub fn modal_refresh() { crate::modal::force_redraw(); }
+
+ pub fn embedded_modal_open()->bool {crate::modal::embedded_open()}
++
++// Server-list integration for the embedded Vencord host. Based on Sunbird
++// plugins/read-all (acasamit and toxin.zero, EUPL-1.2).
++pub(crate) const READ_ALL_ID: u64 = 0x56434f52;
++
++// A channel can show an unread dot before it has a read_states row.
++// Ask Discord to handle each server, never a DM or group channel.
++const GUILDS: &str = "SELECT DISTINCT k FROM guilds WHERE k <> '' AND k NOT GLOB '*[^0-9]*'";
++
++fn current_servers() -> Result<Vec<u64>, &'static str> {
++   use phoenix_runtime::store;
++   let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
++      .ok_or("Missing local profile")?;
++   let migrated = local.join("Discord-PhoenixData");
++   let files = if migrated.join("store").is_dir() {
++      migrated
++   } else {
++      local.join("Discord").join("phoenix")
++   };
++   let active = || -> Option<String> {
++      let prefs = std::path::PathBuf::from(std::env::var_os("APPDATA")?)
++         .join("discord/phoenix/roaming_prefs.json");
++      if prefs.exists() {
++         let data: serde_json::Value = serde_json::from_slice(&std::fs::read(prefs).ok()?).ok()?;
++         if let Some(id) = data.get("desktop.main_account") {
++            return id.as_str().map(str::to_owned);
++         }
++      }
++      if let Some(id) = store::main_account(&files) { return Some(id); }
++      // A background READY event may belong to a different logged-in account.
++      let mut profiles = std::fs::read_dir(files.join("store")).ok()?.flatten()
++         .filter(|entry| entry.path().join("cache.sqlite").is_file());
++      let only = profiles.next()?.file_name().into_string().ok()?;
++      profiles.next().is_none().then_some(only)
++   };
++   let account = active().ok_or("Cannot determine the active account")?;
++   if account.is_empty() || !account.bytes().all(|c| c.is_ascii_digit()) {
++      return Err("Invalid account");
++   }
++   let db = files.join("store").join(&account).join("cache.sqlite");
++   let result = store::sqlite(&db, GUILDS, &[]).map_err(|_| "Cannot read server list")?;
++   let ids = result.rows.iter().filter_map(|row| row.first()?.text()?.parse::<u64>().ok())
++      .filter(|id| *id != 0).collect();
++   if active().as_ref() != Some(&account) {
++      return Err("Account changed");
++   }
++   Ok(ids)
++}
++
++pub(crate) fn press_read_all() {
++   let message = match current_servers() {
++      Err(reason) => reason.to_owned(),
++      Ok(ids) if ids.is_empty() => "No servers in this account".to_owned(),
++      Ok(ids) => {
++         if crate::read_state::mark_read(&ids).is_ok() {
++            format!("Mark as read requested for {} servers", ids.len())
++         } else {
++            "No new read confirmation from Discord".to_owned()
++         }
++      }
++   };
++   log::info!("ReadAll: {message}");
++   let mut notice = Notice::plain("ReadAllNotificationsButton", &message, None);
++   notice.no_persist = true;
++   let _ = show_notice(notice);
++}
++
++pub fn show_call_time(label: Option<String>) {
++   const ID: u64 = 0x5643544d;
++   if !crate::user_panel::hooked() { return; }
++   if let Some(subtitle) = label {
++      crate::user_panel::set(crate::user_panel::Panel {
++         id: ID, title: "In call".into(), subtitle, image: None,
++         buttons: vec![], progress: None,
++      });
++   } else {
++      crate::user_panel::remove(&[ID]);
++   }
++}
+--- a/crates/runtime-desktop/src/server_list.rs
++++ b/crates/runtime-desktop/src/server_list.rs
+@@ -362,7 +362,9 @@
+       .name("sunbird-server-list".to_owned())
+       .spawn(move || {
+          while let Ok(id) = rx.recv() {
+-            if id & phoenix_runtime::wasm::OWNED != 0 {
++            if id == crate::vencord_bridge::READ_ALL_ID {
++               crate::vencord_bridge::press_read_all();
++            } else if id & phoenix_runtime::wasm::OWNED != 0 {
+                phoenix_runtime::wasm_button_pressed(id);
+             } else if let Some(engine) = phoenix_runtime::engine() {
+                js::ui::press_server_list_button(&engine, id);
+--- a/crates/runtime-desktop/src/read_state.rs
++++ b/crates/runtime-desktop/src/read_state.rs
+@@ -46,6 +46,8 @@
+
+ /// How long Discord gets to send [`ACK`] once Mark As Read ran.
+ const ACKED: Duration = Duration::from_secs(10);
++
++pub fn available() -> bool { HANDLER.get().is_some() }
+
+ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    match crate::located::MARK_READ.get(ix) {
