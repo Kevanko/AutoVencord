@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$payloadVersion = "2026.12.17.2"
+$payloadVersion = "2026.12.18.1"
 $payloadRef = if ($env:AUTOVENCORD_PAYLOAD_REF) { $env:AUTOVENCORD_PAYLOAD_REF } else { "main" }
 $baseDir = Join-Path $env:LOCALAPPDATA "AutoVencord"
 $taskName = "AutoVencord Watchdog"
@@ -265,6 +265,8 @@ del /f /q "%BASE_DIR%PhoenixInstallerCli.exe" >nul 2>&1
 del /f /q "%BASE_DIR%phoenix-beta.json" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord-Phoenix.dll" >nul 2>&1
 del /f /q "%BASE_DIR%Phoenix-original.dll" >nul 2>&1
+del /f /q "%BASE_DIR%Phoenix-original-loader.exe" >nul 2>&1
+del /f /q "%BASE_DIR%AutoVencord-Loader.exe" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord-OneClick.bat" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord-Setup.ps1" >nul 2>&1
 del /f /q "%BASE_DIR%AutoVencord-Payload.json" >nul 2>&1

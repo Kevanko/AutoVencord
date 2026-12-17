@@ -7,6 +7,10 @@ Build from native/phoenix in an x64 Visual Studio developer shell with LLVM on P
     cargo build --locked --profile dev-fast -p phoenix_mod_host
     cargo test --locked --profile dev-fast -p phoenix_mod_host --lib
 
+    cargo build --locked --release -p phoenix_mod_loader
+    cargo test --locked --release -p phoenix_mod_loader
+
+- The loader delegates foreground shortcut activation to the official Discord launcher when the same Phoenix executable is running. Background starts leave that session hidden.
 - ReadAllNotificationsButton mounts below Home. It selects distinct server IDs from the active profile, including servers without read-state records and invokes the client's server action. Direct messages are excluded.
 - CallTimer shows elapsed call time in the user panel. Joining before startup is not covered.
 - DisableCallIdle covers the local DM idle timeout only.

@@ -1,4 +1,4 @@
-$script:AutoVencordPayloadVersion = "2026.12.17.2"
+$script:AutoVencordPayloadVersion = "2026.12.18.1"
 $script:AutoVencordExitCodes = @{
     Success = 0
     NetworkFailure = 10
@@ -1160,40 +1160,54 @@ $script:PhoenixCliHash = "B7B31F0E53FAD3D9057666D957C5280C404E941951AAB5EF164320
 $script:PhoenixHostHash = "5F4FC42D09997A7E26BD4FF28CD6DA9AC625CB9F4D716D6625AB3984A015800F"
 $script:PhoenixBaseHash = "D137C28DF410B209EDAF92F057B4369110CECBDBDFC223BED8032F5903D0C4E2"
 
-function Install-PhoenixAdditions {
-    param([switch]$Interactive)
-    $state = Get-PhoenixBetaState
-    if (-not $state.Managed -or $state.Revision -ne "59b0607") { return }
+$script:PhoenixLoaderHash = "0B7793E146B75D924D6B15373553D5573BE66934CDA4B4C2B422C61579C95892"
+
+function Install-PhoenixFile {
+    param([string]$Target, [string]$Asset, [string]$Backup, [string]$ExpectedHash, [string[]]$KnownHashes)
+    $ErrorActionPreference = "Stop"
     $context = Get-AutoVencordContext
-    $dir = Join-Path $env:APPDATA "Vencord\phoenix\bootstrap"
-    $hostPath = Join-Path $dir "phoenix_mod_host.dll"
-    $existing = Get-FileSha256 $hostPath
-    if ($existing -eq $script:PhoenixHostHash) { return }
-    if ($existing -notin @($script:PhoenixBaseHash, "02E1F598072E999B6EB405AA41B0EE1A7106E7A494578E3A67F12EFB622F531F")) {
-        throw "Custom Phoenix host detected. Leaving it unchanged."
-    }
-    $cache = Join-Path $context.BaseDir "AutoVencord-Phoenix.dll"
-    if ((Get-FileSha256 $cache) -ne $script:PhoenixHostHash) {
-        $url = "https://github.com/Kevanko/AutoVencord/releases/download/v2026.12.17.2/AutoVencord-Phoenix.dll"
+    $dir = Split-Path -Parent $Target
+    $existing = Get-FileSha256 $Target
+    if ($existing -eq $ExpectedHash) { return }
+    if ($existing -notin $KnownHashes) { throw "Unknown $Asset installation. Leaving it unchanged." }
+    $cache = Join-Path $context.BaseDir $Asset
+    if ((Get-FileSha256 $cache) -ne $ExpectedHash) {
+        $url = "https://github.com/Kevanko/AutoVencord/releases/download/v2026.12.18.1/$Asset"
         $download = Invoke-DownloadToFile -Urls @($url) -DestinationPath $cache -MinBytes 102400 -ValidationScript {
             param($Path)
-            (Get-FileSha256 $Path) -eq $script:PhoenixHostHash
+            (Get-FileSha256 $Path) -eq $ExpectedHash
         }
-        if (-not $download.Success) { throw "Phoenix add-on download or verification failed." }
+        if (-not $download.Success) { throw "$Asset download or verification failed." }
     }
-
     $temp = Join-Path $dir ("av-" + [guid]::NewGuid().ToString("N") + ".tmp")
     try {
         Copy-Item -LiteralPath $cache -Destination $temp -ErrorAction Stop
-        if ((Get-FileSha256 $temp) -ne $script:PhoenixHostHash -or (Get-FileSha256 $hostPath) -ne $existing) {
+        if ((Get-FileSha256 $temp) -ne $ExpectedHash -or (Get-FileSha256 $Target) -ne $existing) {
             throw "Phoenix files changed during install."
         }
-        [IO.File]::Replace($temp, $hostPath, (Join-Path $context.BaseDir "Phoenix-original.dll"))
-        Write-AutoVencordLog -Action "phoenix-host" -Message "Verified Phoenix add-ons installed."
-        if ($Interactive) { Write-Host "Restart Phoenix and enable ReadAllNotificationsButton in Vencord > Plugins." }
+        [IO.File]::Replace($temp, $Target, (Join-Path $context.BaseDir $Backup))
+        Write-AutoVencordLog -Action "phoenix-install" -Message "Installed verified $Asset."
     } finally {
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
     }
+}
+
+function Install-PhoenixAdditions {
+    param([switch]$Interactive, [switch]$LoaderOnly)
+    $state = Get-PhoenixBetaState
+    if (-not $state.Managed -or $state.Revision -ne "59b0607") { return }
+    $dir = Join-Path $env:APPDATA "Vencord\phoenix\bootstrap"
+    Install-PhoenixFile -Target (Join-Path $dir "phoenix_mod_loader.exe") -Asset "AutoVencord-Loader.exe" -Backup "Phoenix-original-loader.exe" -ExpectedHash $script:PhoenixLoaderHash -KnownHashes @(
+        "BDB3D1FE6DFC42BB27F441B34FE0C94C73B2206DBBE703E616FE5640D287CA0F",
+        "5848BEE0B766CADA2DE836A6308EC28091C7BA72FB47178BAF728DFDF2942C42"
+    )
+    if ($LoaderOnly) { return }
+    $hostPath = Join-Path $dir "phoenix_mod_host.dll"
+    if ((Get-FileSha256 $hostPath) -eq $script:PhoenixHostHash) { return }
+    Install-PhoenixFile -Target $hostPath -Asset "AutoVencord-Phoenix.dll" -Backup "Phoenix-original.dll" -ExpectedHash $script:PhoenixHostHash -KnownHashes @(
+        $script:PhoenixBaseHash, "02E1F598072E999B6EB405AA41B0EE1A7106E7A494578E3A67F12EFB622F531F"
+    )
+    if ($Interactive) { Write-Host "Restart Phoenix and enable ReadAllNotificationsButton in Vencord > Plugins." }
 }
 
 function Invoke-PhoenixBeta {
@@ -1208,7 +1222,10 @@ function Invoke-PhoenixBeta {
         $env:PROCESSOR_ARCHITECTURE -ne "AMD64" -or -not (Get-PhoenixInstall -Root $root)) {
         throw "Phoenix beta requires Discord Stable for Windows x64 in its default folder."
     }
-    if ($Action -eq "update" -and (Test-DiscordClientRunning -DiscordRoot $root)) { return }
+    if ($Action -eq "update" -and (Test-DiscordClientRunning -DiscordRoot $root)) {
+        Install-PhoenixAdditions -LoaderOnly
+        return
+    }
     $operation = $Action
     if ($Action -ne "uninstall") {
         $release = Get-PhoenixRelease -Root $root
@@ -1229,7 +1246,10 @@ function Invoke-PhoenixBeta {
         if (-not $download.Success) { throw "Phoenix installer download or verification failed." }
     }
     if (-not (Test-DiscordPhoenixSelected -Root $root)) { throw "Discord changed client during setup." }
-    if ($Action -eq "update" -and (Test-DiscordClientRunning -DiscordRoot $root)) { return }
+    if ($Action -eq "update" -and (Test-DiscordClientRunning -DiscordRoot $root)) {
+        Install-PhoenixAdditions -LoaderOnly
+        return
+    }
     if ((Get-FileSha256 $cli) -ne $script:PhoenixCliHash) { throw "Phoenix CLI hash mismatch." }
     $process = Start-Process -FilePath $cli -ArgumentList @("--$operation","--branch","phoenix") -PassThru -NoNewWindow
     if (-not $process.WaitForExit(240000)) { throw "Phoenix installer still running. Check its status." }
