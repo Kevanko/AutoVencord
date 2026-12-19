@@ -144,3 +144,46 @@
 
  pub fn install(ix: &crate::located::LazyIndex<'_>) {
     match crate::located::MARK_READ.get(ix) {
+--- a/crates/sigs/src/locate/gpui.rs
++++ b/crates/sigs/src/locate/gpui.rs
+@@ -493,7 +493,10 @@
+ /// description and `on_change` and turn it into a `Div`, in that order.
+ /// 2.0.101557 moved the Developer Mode row to a new component that builds no
+ /// `Switch`.
+-const SWITCH_ROWS: [&[u8]; 2] = [b"set-devmode", b"system-start-minimized"];
++// Phoenix 101989 uses declarative system rows. Keep independent accessibility and party switches.
++const SWITCH_ROWS: [&[u8]; 4] = [
++   b"set-devmode", b"system-start-minimized", b"a11y-desaturate", b"party-mode-combo-sounds",
++];
+
+ /// The first of [`SWITCH_ROWS`] that builds a `Switch`.
+ fn first_switch_row(ix: &Index<'_>) -> Found<SwitchRow> {
+--- a/crates/sigs/src/locate/settings.rs
++++ b/crates/sigs/src/locate/settings.rs
+@@ -356,7 +356,8 @@
+
+    let func = ix
+       .literal(b"privacy-loading")
+-      .one("settings page loading ids load")?;
++      .one("settings page loading ids load")
++      .or_else(|_| ix.literal(b"accessibility-loading").one("accessibility loading row"))?;
+    // The hidden return pointer takes the first argument register on x86-64
+    // and x8 on arm64, so `self` arrives second or first.
+    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
+@@ -1139,5 +1140,16 @@
+       })
+       .map(|handler| handler.start)
+       .collect::<Vec<_>>();
++   if found.len() > 1 {
++      // An outlined store can itself read the page and match the handler shape.
++      // The sidebar setter must write the new page before notifying the handler.
++      let sidebar = found.iter().copied().filter(|&handler| {
++         let Ok(pair) = settings_page_select(ix, page_offset, handler) else { return false };
++         let Ok(setter) = ix.func(pair.setter) else { return false };
++         setter.calls().iter().take_while(|&&child| child != handler)
++            .any(|&child| ix.func(child).is_ok_and(|f| f.steps().iter().any(stores)))
++      }).collect::<Vec<_>>();
++      return one("settings page-changed handler after page write", &sidebar);
++   }
+    one("settings page-changed handler", &found)
+ }

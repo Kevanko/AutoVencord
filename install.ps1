@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$AUTOVENCORD_PAYLOAD_VERSION = "2026.12.18.1"
+$AUTOVENCORD_PAYLOAD_VERSION = "2026.12.20.1"
 $installerPayloadRef = if ($env:AUTOVENCORD_PAYLOAD_REF) { $env:AUTOVENCORD_PAYLOAD_REF } else { "main" }
 $installerPayloadMarker = "AUTOVENCORD_PAYLOAD_VERSION"
 $windowTitle = "AutoVencord"
@@ -1151,6 +1151,12 @@ function Invoke-Uninstall {
         (Join-Path $context.BaseDir "Phoenix-original.dll"),
         (Join-Path $context.BaseDir "Phoenix-original-loader.exe"),
         (Join-Path $context.BaseDir "AutoVencord-Loader.exe"),
+        (Join-Path $context.BaseDir "AutoVencord-Native.dll"),
+        (Join-Path $context.BaseDir "AutoVencord-Scanner.exe"),
+        (Join-Path $context.BaseDir "Phoenix-previous-launch.bak"),
+        (Join-Path $context.BaseDir "Phoenix-previous-host.bak"),
+        (Join-Path $context.BaseDir "Phoenix-previous-scanner.bak"),
+        (Join-Path $context.BaseDir "Phoenix-legacy-scanner.bak"),
         $context.BatchPath,
         $context.SetupPath,
         $context.PayloadManifestPath,

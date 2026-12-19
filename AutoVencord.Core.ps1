@@ -1,4 +1,4 @@
-$script:AutoVencordPayloadVersion = "2026.12.18.1"
+$script:AutoVencordPayloadVersion = "2026.12.20.1"
 $script:AutoVencordExitCodes = @{
     Success = 0
     NetworkFailure = 10
@@ -1160,7 +1160,11 @@ $script:PhoenixCliHash = "B7B31F0E53FAD3D9057666D957C5280C404E941951AAB5EF164320
 $script:PhoenixHostHash = "5F4FC42D09997A7E26BD4FF28CD6DA9AC625CB9F4D716D6625AB3984A015800F"
 $script:PhoenixBaseHash = "D137C28DF410B209EDAF92F057B4369110CECBDBDFC223BED8032F5903D0C4E2"
 
-$script:PhoenixLoaderHash = "0B7793E146B75D924D6B15373553D5573BE66934CDA4B4C2B422C61579C95892"
+$script:PhoenixLoaderHash = "1106AC7C3CBD1F55D2FC9083C842F8F06654972B5EFF748DE96F5DD50F893BAB"
+$script:NativeClientHash = "12419bc30b7ed74ed5d02dbbf6da0a9ae6df7266c8d2153a9c93f461b2737085"
+$script:NativeHostHash = "d42b8c34838864437774b47d2b5a4501b816f058807a07d089fa7e819eecc92d"
+$script:NativeScannerHash = "d1a3b1440f49bbafc6453e1215106ad966b49b9fdf77c3edf4b43fb505f69f93"
+$script:BaseScannerHash = "6198e7b3d289222eec0d9e622bf98ba714029124b9885fbe7c1477a753b8a2fe"
 
 function Install-PhoenixFile {
     param([string]$Target, [string]$Asset, [string]$Backup, [string]$ExpectedHash, [string[]]$KnownHashes)
@@ -1172,7 +1176,7 @@ function Install-PhoenixFile {
     if ($existing -notin $KnownHashes) { throw "Unknown $Asset installation. Leaving it unchanged." }
     $cache = Join-Path $context.BaseDir $Asset
     if ((Get-FileSha256 $cache) -ne $ExpectedHash) {
-        $url = "https://github.com/Kevanko/AutoVencord/releases/download/v2026.12.18.1/$Asset"
+        $url = "https://github.com/Kevanko/AutoVencord/releases/download/v2026.12.20.1/$Asset"
         $download = Invoke-DownloadToFile -Urls @($url) -DestinationPath $cache -MinBytes 102400 -ValidationScript {
             param($Path)
             (Get-FileSha256 $Path) -eq $ExpectedHash
@@ -1192,21 +1196,95 @@ function Install-PhoenixFile {
     }
 }
 
+function Install-PhoenixProfile {
+    param([string]$Dir, [switch]$Native)
+    $ErrorActionPreference = "Stop"
+    $context = Get-AutoVencordContext
+    $launch = Join-Path $Dir "launch.json"
+    $config = Read-JsonFile $launch
+    if ($config.channel -ne "stable" -or $config.executable -ne "Discord.exe" -or $config.discordRoot -ne $context.DiscordRoot) {
+        throw "Unexpected Phoenix channel or location."
+    }
+    $scanner = Join-Path $Dir "phoenix_compatibility.exe"
+    $dll = Join-Path $Dir "phoenix_mod_host.dll"
+    $oldScanner = Get-FileSha256 $scanner
+    $oldHost = Get-FileSha256 $dll
+    $hosts = @($script:PhoenixHostHash, $script:PhoenixBaseHash, $script:NativeHostHash,
+        "02E1F598072E999B6EB405AA41B0EE1A7106E7A494578E3A67F12EFB622F531F",
+        "582AA9B435696A50A64B609C7C0EC009AB283439342846A9E7375221D16BB6F4")
+    $scanners = @($script:BaseScannerHash, $script:NativeScannerHash,
+        "75CD435E3D999C4BE87C3D3C2B708A9864D8111F0AE47B3F20CDB568BCBD6EF4")
+    if ($oldHost -notin $hosts -or $oldScanner -notin $scanners) { throw "Custom Phoenix profile left unchanged." }
+    $hostHash = if ($Native) { $script:NativeHostHash } else { $script:PhoenixHostHash }
+    $scannerHash = if ($Native) { $script:NativeScannerHash } else { $script:BaseScannerHash }
+    $client = if ($Native) { $script:NativeClientHash } else { $null }
+    if ($oldHost -eq $hostHash -and $oldScanner -eq $scannerHash -and
+        $config.files.'phoenix_compatibility.exe' -eq $scannerHash -and
+        $config.files.'phoenix_mod_host.dll' -eq $hostHash -and $config.nativeOnlyExecutable -eq $client) { return }
+
+    $legacy = Join-Path $context.BaseDir "Phoenix-legacy-scanner.bak"
+    $hostBackup = Join-Path $context.BaseDir "Phoenix-previous-host.bak"
+    $scanBackup = Join-Path $context.BaseDir "Phoenix-previous-scanner.bak"
+    $temp = Join-Path $Dir ("av-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    $changedHost = $false
+    $changedScanner = $false
+    try {
+        $asset = if ($Native) { "AutoVencord-Native.dll" } else { "AutoVencord-Phoenix.dll" }
+        Install-PhoenixFile -Target $dll -Asset $asset -Backup "Phoenix-previous-host.bak" -ExpectedHash $hostHash -KnownHashes $hosts
+        $changedHost = $oldHost -ne $hostHash
+        if ($Native) {
+            if ($oldScanner -eq $script:BaseScannerHash) { Copy-Item -LiteralPath $scanner -Destination $legacy -Force }
+            Install-PhoenixFile -Target $scanner -Asset "AutoVencord-Scanner.exe" -Backup "Phoenix-previous-scanner.bak" -ExpectedHash $scannerHash -KnownHashes $scanners
+            $config | Add-Member -NotePropertyName nativeOnlyExecutable -NotePropertyValue $client -Force
+        } else {
+            if ($oldScanner -ne $scannerHash) {
+                Copy-Item -LiteralPath $legacy -Destination $temp
+                if ((Get-FileSha256 $temp) -ne $scannerHash) { throw "Invalid legacy scanner backup." }
+                [IO.File]::Replace($temp, $scanner, $scanBackup)
+            }
+            $config.PSObject.Properties.Remove("nativeOnlyExecutable")
+        }
+        $changedScanner = $oldScanner -ne $scannerHash
+        $config.files.'phoenix_mod_host.dll' = $hostHash.ToLowerInvariant()
+        $config.files.'phoenix_compatibility.exe' = $scannerHash.ToLowerInvariant()
+        $config.files.'phoenix_mod_loader.exe' = $script:PhoenixLoaderHash.ToLowerInvariant()
+        [IO.File]::WriteAllText($temp, ($config | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
+        [IO.File]::Replace($temp, $launch, (Join-Path $context.BaseDir "Phoenix-previous-launch.bak"))
+    } catch {
+        if ($changedScanner) { Copy-Item -LiteralPath $scanBackup -Destination $scanner -Force }
+        if ($changedHost) { Copy-Item -LiteralPath $hostBackup -Destination $dll -Force }
+        throw
+    } finally {
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Install-PhoenixAdditions {
     param([switch]$Interactive, [switch]$LoaderOnly)
+    $ErrorActionPreference = "Stop"
     $state = Get-PhoenixBetaState
     if (-not $state.Managed -or $state.Revision -ne "59b0607") { return }
     $dir = Join-Path $env:APPDATA "Vencord\phoenix\bootstrap"
     Install-PhoenixFile -Target (Join-Path $dir "phoenix_mod_loader.exe") -Asset "AutoVencord-Loader.exe" -Backup "Phoenix-original-loader.exe" -ExpectedHash $script:PhoenixLoaderHash -KnownHashes @(
+        "0B7793E146B75D924D6B15373553D5573BE66934CDA4B4C2B422C61579C95892",
+        "6433EF5AEAF9C605E7718B829B66FFFC414E5D1974C1F0F29722396C475D0555",
+        "07017D23FEF0BEBCAE1BD1B7637FDA4B58C18E628CDE8314BB91DB1BAC59C151",
         "BDB3D1FE6DFC42BB27F441B34FE0C94C73B2206DBBE703E616FE5640D287CA0F",
         "5848BEE0B766CADA2DE836A6308EC28091C7BA72FB47178BAF728DFDF2942C42"
     )
     if ($LoaderOnly) { return }
-    $hostPath = Join-Path $dir "phoenix_mod_host.dll"
-    if ((Get-FileSha256 $hostPath) -eq $script:PhoenixHostHash) { return }
-    Install-PhoenixFile -Target $hostPath -Asset "AutoVencord-Phoenix.dll" -Backup "Phoenix-original.dll" -ExpectedHash $script:PhoenixHostHash -KnownHashes @(
-        $script:PhoenixBaseHash, "02E1F598072E999B6EB405AA41B0EE1A7106E7A494578E3A67F12EFB622F531F"
-    )
+    $root = (Get-AutoVencordContext).DiscordRoot
+    $toml = Get-Content -LiteralPath (Join-Path $root "install-state/phoenix.toml") -Raw
+    $version = [regex]::Match($toml, '(?m)^\s*next\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+    if (!$version) { throw "Missing Phoenix version." }
+    if ($version -eq "2.0.101989") {
+        if ((Get-FileSha256 (Join-Path $root "phoenix-$version/Discord.exe")) -ne $script:NativeClientHash) {
+            throw "Unknown Phoenix executable. Keeping current profile."
+        }
+        Install-PhoenixProfile -Dir $dir -Native
+    } elseif ([version]$version -lt [version]"2.0.101989") {
+        Install-PhoenixProfile -Dir $dir
+    } else { return }
     if ($Interactive) { Write-Host "Restart Phoenix and enable ReadAllNotificationsButton in Vencord > Plugins." }
 }
 

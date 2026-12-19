@@ -37,16 +37,56 @@
      Plugin {
          name: "FakeNitro",
          folder: "fakeNitro",
-@@ -109,6 +137,8 @@
+@@ -109,8 +137,46 @@
      log: logger::Log,
      cache: hidden::Cache,
      account: String,
+-    premium: bool,
+-}
 +    voice_session: Option<String>,
 +    voice_channel: Option<String>,
-     premium: bool,
- }
++    premium: Option<bool>,
++}
++fn update_nitro(previous: Option<bool>, user: &Value) -> Option<bool> {
++    match user.get("premium_type") {
++        None => previous,
++        Some(value) => value.as_u64().map(|tier| tier != 0),
++    }
++}
++
++fn may_rewrite(state: &State, account: Option<&str>) -> bool {
++    state.premium == Some(false) && !state.account.is_empty() && account == Some(state.account.as_str())
++}
++
++fn active_account() -> Option<String> {
++    let path = std::path::PathBuf::from(std::env::var_os("APPDATA")?)
++        .join("discord/phoenix/roaming_prefs.json");
++    let prefs: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
++    prefs["desktop.main_account"].as_str().map(str::to_owned)
++}
++
++#[test]
++fn nitro_never_rewrites_for_paid_unknown_or_background_accounts() {
++    let mut state = State::default();
++    state.account = "1".into();
++    assert!(!may_rewrite(&state, Some("1")));
++    for tier in [1, 2, 3] {
++        let paid = update_nitro(None, &json!({"premium_type":tier}));
++        state.premium = update_nitro(paid, &json!({"username":"ignored"}));
++        assert_eq!(state.premium, Some(true));
++        assert!(!may_rewrite(&state, Some("1")));
++    }
++    state.premium = update_nitro(None, &json!({"premium_type":0}));
++    assert!(!may_rewrite(&state, Some("2")));
++    assert!(!may_rewrite(&state, None));
++    assert!(may_rewrite(&state, Some("1")));
++    assert_eq!(update_nitro(state.premium, &json!({"premium_type":null})), None);
++}
++
  static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
-@@ -177,6 +207,9 @@
+
+ pub fn enabled(name: &str) -> bool {
+@@ -177,6 +243,9 @@
      let result = ui::prepare_plugins(
          &settings::home(),
          ui::EmbeddedPlugins {
@@ -56,7 +96,7 @@
              gateway,
              filter_request,
              command_visible,
-@@ -231,10 +264,31 @@
+@@ -231,16 +300,38 @@
      } else {
          &mut envelope
      };
@@ -87,8 +127,78 @@
 +            state.voice_session = data["session_id"].as_str().map(str::to_owned);
              if let Some(id) = data["user"]["id"].as_str() {
                  if state.account != id {
++                    state.premium = None;
                      state.cache = hidden::Cache::default();
-@@ -900,3 +954,44 @@
+                 }
+                 state.account = id.into();
+-                state.premium = data["user"]["premium_type"].as_u64().unwrap_or(0) > 0;
++                state.premium = update_nitro(state.premium, &data["user"]);
+                 state.log.account(id);
+             }
+             for guild in data["guilds"].as_array().into_iter().flatten() {
+@@ -248,7 +339,7 @@
+             }
+         }
+         "USER_UPDATE" if data["id"].as_str() == Some(&state.account) => {
+-            state.premium = data["premium_type"].as_u64().unwrap_or(0) > 0;
++            state.premium = update_nitro(state.premium, &data);
+         }
+         "GUILD_CREATE" | "GUILD_UPDATE" => state.cache.guild(data),
+         "GUILD_MEMBER_UPDATE" | "GUILD_MEMBER_ADD" => {
+@@ -372,11 +463,12 @@
+             if let Some(id) = user["id"].as_str() {
+                 let mut state = STATE.lock().ok()?;
+                 if state.account != id {
++                    state.premium = None;
+                     state.cache = hidden::Cache::default();
+                 }
+                 state.account = id.into();
+                 state.log.account(id);
+-                state.premium = user["premium_type"].as_u64().unwrap_or(0) > 0;
++                state.premium = update_nitro(state.premium, &user);
+             }
+         }
+         return None;
+@@ -479,16 +571,16 @@
+     }
+     let state = STATE.lock().ok()?;
+     let options: fake::Settings = options("FakeNitro");
++    if !may_rewrite(&state, active_account().as_deref()) { return None; }
+     fake::outgoing(body, &options, |id, animated| {
+-        state.premium
+-            || (!animated
++        !animated
+                 && state.cache.emojis.get(id).is_some_and(|(guild, _)| {
+                     state
+                         .cache
+                         .channels
+                         .get(channel)
+                         .is_some_and(|channel| channel["guild_id"].as_str() == Some(guild))
+-                }))
++                })
+     })
+ }
+ fn sticker(id: u64, channel: u64) -> bool {
+@@ -500,15 +592,11 @@
+         return false;
+     }
+     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+-    if state.premium {
++    if !may_rewrite(&state, active_account().as_deref()) {
+         return false;
+     }
+-    let fallback = json!({"id":id.to_string(),"name":"FakeNitroSticker","format_type":1});
+-    let sticker = state
+-        .cache
+-        .stickers
+-        .get(&id.to_string())
+-        .unwrap_or(&fallback);
++    let Some(sticker) = state.cache.stickers.get(&id.to_string()) else { return false; };
++    if sticker["guild_id"].as_str().is_none() { return false; }
+     if sticker["guild_id"].as_str().is_some_and(|guild| {
+         state
+             .cache
+@@ -900,3 +988,44 @@
          sections,
      );
  }
@@ -144,6 +254,74 @@
      "FakeNitro": {
          "name": "FakeNitro",
          "authors": [
+--- a/native/phoenix/host/src/lib.rs
++++ b/native/phoenix/host/src/lib.rs
+@@ -284,6 +284,7 @@
+     if result != 0 {
+         return result;
+     }
++    #[cfg(not(feature = "native-only"))]
+     if ACCESS_SCREEN_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
+         match std::panic::catch_unwind(|| {
+             phoenix_runtime_desktop::vencord_bridge::prepare_access_screen_override(
+--- a/native/phoenix/host/src/settings.rs
++++ b/native/phoenix/host/src/settings.rs
+@@ -58,7 +58,7 @@
+     } else {
+         super::preferences::normalize(serde_json::json!({}))?
+     };
+-    let enabled = data["plugins"]["PhoenixSwitcher"]["enabled"]
++    let enabled = !cfg!(feature = "native-only") && data["plugins"]["PhoenixSwitcher"]["enabled"]
+         .as_bool()
+         .unwrap_or(true);
+     let _ = STARTUP_PLUGINS.set(data["plugins"].clone());
+@@ -173,7 +173,7 @@
+         data["cloud"] = previous["cloud"].clone();
+     }
+     let data = super::preferences::normalize(data)?;
+-    let on = data["plugins"]["PhoenixSwitcher"]["enabled"]
++    let on = !cfg!(feature = "native-only") && data["plugins"]["PhoenixSwitcher"]["enabled"]
+         .as_bool()
+         .unwrap_or(true);
+     super::preferences::write(&home().join("backups/before-last-restore.json"), previous)?;
+@@ -189,6 +189,9 @@
+ }
+
+ fn change_plugin(on: bool, data: serde_json::Value) -> Result<(), String> {
++    if on && cfg!(feature = "native-only") {
++        return Err("PhoenixSwitcher is unavailable in this native-only build".into());
++    }
+     let control = CONTROL.get().ok_or("Plugin control not ready")?;
+     let previous = enabled();
+     if on == previous {
+@@ -297,7 +300,8 @@
+         let good = root.join("good.json");
+         super::super::preferences::write(&good,serde_json::json!({"plugins":{"PhoenixSwitcher":{"enabled":true}},"notifications":{"position":"top-right"}})).unwrap();
+         super::super::backup::import_file(&good).unwrap();
+-        assert!(enabled());
++        assert_eq!(enabled(), !cfg!(feature = "native-only"));
++        assert_eq!(config()["plugins"]["PhoenixSwitcher"]["enabled"], true);
+         assert!(!needs_restart());
+         assert_eq!(
+             super::super::preferences::read(&root.join("backups/before-last-restore.json"))
+--- a/native/phoenix/host/Cargo.toml
++++ b/native/phoenix/host/Cargo.toml
+@@ -29,3 +29,6 @@
+ [[example]]
+ name = "access_locator"
+ path = "../tests/access_locator.rs"
++
++[features]
++native-only = []
+--- a/native/phoenix/compatibility/Cargo.toml
++++ b/native/phoenix/compatibility/Cargo.toml
+@@ -11,3 +11,6 @@
+ phoenix-hook = { path = "../vendor/sunbird/crates/hook" }
+ phoenix-sigs = { path = "../vendor/sunbird/crates/sigs" }
+ serde_json = "1"
++
++[features]
++native-only = []
 --- a/native/phoenix/loader/src/main.rs
 +++ b/native/phoenix/loader/src/main.rs
 @@ -121,13 +121,17 @@
@@ -166,7 +344,7 @@
          .args(std::env::args().skip(2))
          .spawn()
          .map_err(|e| e.to_string())?;
-@@ -281,7 +285,12 @@
+@@ -281,7 +285,75 @@
      }
  }
 
@@ -176,22 +354,97 @@
 +    Running(u32),
 +}
 +
-+fn launch(path: &std::path::Path, inactive: bool) -> Result<LaunchResult, String> {
++fn restore_window(pid: u32) -> bool {
++    use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
++    struct Search { pid: u32, best: HWND, area: i64 }
++    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> i32 {
++        unsafe {
++            let search = &mut *(param as *mut Search);
++            let mut owner = 0;
++            GetWindowThreadProcessId(hwnd, &mut owner);
++            if owner != search.pid || !GetWindow(hwnd, GW_OWNER).is_null()
++                || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0
++                || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0
++            { return 1; }
++            let mut rect = RECT::default();
++            if GetWindowRect(hwnd, &mut rect) == 0 { return 1; }
++            let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
++            if area > search.area {
++                search.best = hwnd;
++                search.area = area;
++            }
++            1
++        }
++    }
++    let mut search = Search { pid, best: null_mut(), area: 0 };
++    unsafe {
++        EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM);
++        let hwnd = search.best;
++        if hwnd.is_null() { return false; }
++        if IsIconic(hwnd) != 0 {
++            ShowWindowAsync(hwnd, SW_RESTORE);
++        } else if IsWindowVisible(hwnd) == 0 {
++            ShowWindowAsync(hwnd, SW_SHOW);
++        }
++        for _ in 0..25 {
++            if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
++                let popup = GetLastActivePopup(hwnd);
++                let target = if !popup.is_null() && IsWindowVisible(popup) != 0 { popup } else { hwnd };
++                SetForegroundWindow(target);
++                if GetForegroundWindow() == target {
++                    bootstrap_log("verified running Discord window is in foreground");
++                    return true;
++                }
++            }
++            std::thread::sleep(std::time::Duration::from_millis(20));
++        }
++    }
++    false
++}
++
++fn activate_running(config: &serde_json::Value, inactive: bool, pid: u32) -> Result<(), String> {
++    if inactive {
++        bootstrap_log("background launch skipped for running Phoenix");
++    } else if !restore_window(pid) {
++        bootstrap_log("no foreground window; requesting activation via Discord launcher");
++        official_command(config)?.spawn().map_err(|e| e.to_string())?;
++        for _ in 0..12 {
++            std::thread::sleep(std::time::Duration::from_millis(100));
++            if restore_window(pid) { return Ok(()); }
++        }
++        return Err("Discord did not expose a foreground window after activation".into());
++    }
++    Ok(())
++}
++
++fn running_client(path: &std::path::Path) -> Result<Option<u32>, String> {
      let mut pids = vec![0u32; 4096];
      let mut needed = 0;
      let capacity = std::mem::size_of_val(pids.as_slice()) as u32;
-@@ -311,9 +320,7 @@
+@@ -309,12 +381,17 @@
+         if existing.file_name().is_some_and(|name| {
+             name.to_string_lossy()
                  .eq_ignore_ascii_case(&path.file_name().unwrap_or_default().to_string_lossy())
-         }) && existing.canonicalize().ok().as_deref() == Some(path)
+-        }) && existing.canonicalize().ok().as_deref() == Some(path)
++        }) && existing.canonicalize().is_ok_and(|actual| restart_target_matches(&actual, path))
          {
 -            return Err(format!(
 -                "Phoenix is already running (PID={pid}). Exit it completely from its system tray, then run this launcher again."
 -            ));
-+            return Ok(LaunchResult::Running(pid));
-         }
+-        }
++            return Ok(Some(pid));
++        }
++    }
++    Ok(None)
++}
++
++fn launch(path: &std::path::Path, inactive: bool) -> Result<LaunchResult, String> {
++    if let Some(pid) = running_client(path)? {
++        return Ok(LaunchResult::Running(pid));
      }
      let mut startup: StartupInfo = unsafe { std::mem::zeroed() };
-@@ -343,12 +350,12 @@
+     startup.size = std::mem::size_of::<StartupInfo>() as u32;
+@@ -343,12 +420,12 @@
      {
          return Err(std::io::Error::last_os_error().to_string());
      }
@@ -206,7 +459,21 @@
  }
 
  fn host_module(process: *mut c_void) -> Result<Option<*mut c_void>, String> {
-@@ -656,15 +663,21 @@
+@@ -619,6 +696,13 @@
+             }
+         }
+         let config = managed_config()?;
++        // An update can change the next version while an older session is still in the tray.
++        if !args.iter().any(|arg| arg == "--require-native")
++            && let Ok(next) = target_executable(Some(&config))?.canonicalize()
++            && let Some(pid) = running_client(&next)?
++        {
++            return activate_running(&config, inactive, pid);
++        }
+         match managed_supported(&config)? {
+             compatibility::Decision::Official => {
+                 bootstrap_log("native mod inactive; using official launcher");
+@@ -656,15 +740,14 @@
          .canonicalize()
          .map_err(|e| e.to_string())?;
      let mut launched = if launching {
@@ -216,26 +483,20 @@
 -                bootstrap_log(
 -                    "managed client already running; skipped duplicate launch without an unpatched fallback",
 -                );
+-                return Ok(());
 +        match launch(&expected, inactive)? {
 +            LaunchResult::Started(client) => Some(client),
 +            LaunchResult::Running(pid) => {
 +                let Some(config) = config.as_ref() else {
 +                    return Err(format!("Phoenix is already running (PID={pid})."));
 +                };
-+                if inactive {
-+                    bootstrap_log("background launch skipped for running Phoenix");
-+                } else {
-+                    // Let Discord restore its own tray window without forwarding loader flags.
-+                    official_command(config)?.spawn().map_err(|e| e.to_string())?;
-+                    bootstrap_log("requested activation of running Phoenix via Discord launcher");
-+                }
-                 return Ok(());
++                return activate_running(config, inactive, pid);
              }
 -            Err(error) => return Err(error),
          }
      } else {
          None
-@@ -800,6 +813,14 @@
+@@ -800,6 +883,14 @@
  mod managed_tests {
      use super::*;
      use sha2::{Digest, Sha256};
@@ -250,3 +511,100 @@
      #[test]
      fn managed_launch_waits_for_the_first_startup_and_releases_the_lock() {
          let name = format!("Local\\VencordPhoenixTest-{}", std::process::id());
+--- a/native/phoenix/loader/src/compatibility.rs
++++ b/native/phoenix/loader/src/compatibility.rs
+@@ -173,6 +173,15 @@
+         return Err("Migration helper checksum mismatch".into());
+     }
+     Ok(helper)
++}
++
++fn known_optional_features(report: &Value) -> bool {
++    report["nativeOnly"] == true && report["supported"] == true
++        && report["criticalFailures"] == json!([])
++        && report["failures"].as_array().is_some_and(|failures| failures.iter().all(|failure| {
++            failure["critical"] == false && matches!(failure["check"].as_str(),
++                Some("message_foreground" | "message_painters" | "pending_delete" | "window_validation"))
++        }))
+ }
+
+ pub fn check(config: &Value, executable_hash: &str) -> Result<Decision, String> {
+@@ -303,7 +312,22 @@
+             critical,
+             file.display()
+         ));
+-        if !critical && (present.is_empty() || present.is_subset(&suppressed)) {
++        if critical && std::env::args().nth(1).as_deref() == Some("--installed")
++            && !std::env::args().any(|arg| arg == "--require-native")
++        {
++            super::bootstrap_log("critical compatibility failure; starting Discord without native mods");
++            return Ok(Decision::Official);
++        }
++        if report["nativeOnly"] == true {
++            let host = bootstrap.join("phoenix_mod_host.dll");
++            if config["nativeOnlyExecutable"].as_str() != Some(executable_hash)
++                || config["files"]["phoenix_mod_host.dll"].as_str() != Some(&hash(&host)?)
++            {
++                super::bootstrap_log("native-only build mismatch; using official Discord");
++                return Ok(Decision::Official);
++            }
++        }
++        if !critical && (present.is_empty() || present.is_subset(&suppressed) || known_optional_features(&report)) {
+             match seed_runtime_locators(&home, &report) {
+                 Ok(count) if count > 0 => super::bootstrap_log(&format!(
+                     "Reused {count} validated compatibility locator results for native startup"
+@@ -456,6 +480,19 @@
+ mod tests {
+     use super::*;
+     #[test]
++    fn native_only_profile_rejects_unknown_or_critical_failures() {
++        let mut report = json!({"nativeOnly":true,"supported":true,"criticalFailures":[],
++            "failures":[{"check":"pending_delete","critical":false}]});
++        assert!(known_optional_features(&report));
++        report["failures"][0]["critical"] = json!(true);
++        assert!(!known_optional_features(&report));
++        report["failures"][0] = json!({"check":"settings_section","critical":false});
++        assert!(!known_optional_features(&report));
++        report["supported"] = json!(false);
++        assert!(!known_optional_features(&report));
++    }
++
++    #[test]
+     fn native_seed_preserves_a_warm_cache_and_rejects_failed_results() {
+         let home = std::env::temp_dir().join(format!("vencord-seed-{}", std::process::id()));
+         std::fs::create_dir_all(&home).unwrap();
+--- a/native/phoenix/tests/access_locator.rs
++++ b/native/phoenix/tests/access_locator.rs
+@@ -308,6 +308,7 @@
+             Ok(5usize)
+         })
+     );
++    #[cfg(not(feature = "native-only"))]
+     let _ = probe!(
+         "access_gate",
+         locate::access_gate(index).map(|function| function.start)
+@@ -512,6 +513,7 @@
+         "guild_context_menu",
+         "gateway_registry",
+         "gateway_handlers",
++        #[cfg(not(feature = "native-only"))]
+         "access_gate",
+         "sentry_shutdown",
+         "sentry_constructor",
+@@ -566,6 +568,7 @@
+     let required = [
+         "gateway_registry",
+         "gateway_handlers",
++        #[cfg(not(feature = "native-only"))]
+         "access_gate",
+         "sentry_shutdown",
+         "mana_theme",
+@@ -590,7 +593,7 @@
+         })
+         .copied()
+         .collect::<Vec<_>>();
+-    let report = serde_json::json!({"schemaVersion":1,"locatorSource":phoenix_sigs::SOURCE,"total":results.len(),"checked":checked,"skipped":results.len()-checked,"passed":results.values().filter(|result|result["ok"] == true).count(),"failed":results.values().filter(|result|result["ok"] != true && result["skipped"] != true).count(),"unavailable":failures.len(),"criticalFailures":critical,"supported":critical.is_empty(),"failures":failures,"runtimeLocators":runtime_seed(index, &results),"checks":results});
++    let report = serde_json::json!({"schemaVersion":1,"nativeOnly":cfg!(feature = "native-only"),"locatorSource":phoenix_sigs::SOURCE,"total":results.len(),"checked":checked,"skipped":results.len()-checked,"passed":results.values().filter(|result|result["ok"] == true).count(),"failed":results.values().filter(|result|result["ok"] != true && result["skipped"] != true).count(),"unavailable":failures.len(),"criticalFailures":critical,"supported":critical.is_empty(),"failures":failures,"runtimeLocators":runtime_seed(index, &results),"checks":results});
+     if let Some(path) = std::env::args()
+         .position(|arg| arg == "--report")
+         .and_then(|at| std::env::args().nth(at + 1))
